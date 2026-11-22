@@ -9,6 +9,7 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.Slider;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
@@ -16,6 +17,7 @@ import javafx.scene.control.TextField;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
+import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
@@ -71,6 +73,18 @@ public class FamilySimulation extends Application {
         @Override public String toString() { return label; }
     }
 
+    /** 优惠方式：新家庭在家庭分配基础上额外获得的财富如何分配 */
+    enum FavorMode {
+        NONE("不优惠"),
+        A("优惠A（额外财富全部给A）"),
+        B("优惠B（额外财富全部给B）"),
+        EQUAL("平等优惠（额外财富A/B平分）");
+
+        final String label;
+        FavorMode(String label) { this.label = label; }
+        @Override public String toString() { return label; }
+    }
+
     /** 家庭：不可变模型 */
     static final class Family {
         final double totalMoney;
@@ -93,21 +107,37 @@ public class FamilySimulation extends Application {
             }
         }
 
-        /** 判断Family是否有效（totalMoney > 32） */
-        boolean isValid() {
-            return totalMoney > 32;
+        /** 按显式 a/b 金额构造（用于优惠加成），totalMoney=aMoney+bMoney，类型保持继承结果 */
+        private Family(double aMoney, double bMoney, String type) {
+            this.totalMoney = aMoney + bMoney;
+            this.type = type;
+            this.aMoney = aMoney;
+            this.bMoney = bMoney;
+        }
+
+        /** 按显式 a/b 金额创建家庭 */
+        static Family explicit(double aMoney, double bMoney, String type) {
+            return new Family(aMoney, bMoney, type);
+        }
+
+        /** 判断Family是否有效（totalMoney 需大于斩杀线） */
+        boolean isValid(double threshold) {
+            return totalMoney > threshold;
         }
 
         /**
          * 两个Family结合生成新的Family。
-         * 条件：f1、f2均有效，且 f1.aMoney > f2.bMoney。
-         * 新Family的totalMoney = f1.aMoney + f2.bMoney，需 > 32。
+         * ignoreAllRules=true（感性配对）时忽略全部配对规则
+         * （双方 totalMoney>斩杀线、f1.aMoney>f2.bMoney、后代 totalMoney>斩杀线）直接结合。
          */
-        static Family marry(Family f1, Family f2, String newType) {
-            if (!f1.isValid() || !f2.isValid()) return null;
-            if (f1.aMoney <= f2.bMoney) return null;
+        static Family marry(Family f1, Family f2, String newType, boolean ignoreAllRules,
+                            double threshold) {
             double newTotalMoney = f1.aMoney + f2.bMoney;
-            if (newTotalMoney <= 32) return null;
+            if (!ignoreAllRules) {
+                if (!f1.isValid(threshold) || !f2.isValid(threshold)) return null;
+                if (f1.aMoney <= f2.bMoney) return null;
+                if (newTotalMoney <= threshold) return null;
+            }
             return new Family(newTotalMoney, newType);
         }
 
@@ -192,13 +222,13 @@ public class FamilySimulation extends Application {
     }
 
     /**
-     * 初始家庭：三种类型，每种类型生成 money 从 1 到 100（各一个）的家庭，
-     * 每种类型100个，共300个。
+     * 初始家庭：三种类型，每种类型生成 money 从 1 到 perType（各一个）的家庭，
+     * 每种类型 perType 个，共 3*perType 个。
      */
-    static List<Family> initialFamilies() {
-        List<Family> families = new ArrayList<>(300);
+    static List<Family> initialFamilies(int perType) {
+        List<Family> families = new ArrayList<>(perType * TYPES.length);
         for (String type : TYPES) {
-            for (int money = 1; money <= 100; money++) {
+            for (int money = 1; money <= perType; money++) {
                 families.add(new Family(money, type));
             }
         }
@@ -240,16 +270,55 @@ public class FamilySimulation extends Application {
     }
 
     /**
+     * 一对家庭产生一个后代（失败返回null）。
+     * emotionality 为 0~100 的社会感性程度：以该概率忽略全部配对规则（双方/后代 totalMoney>斩杀线、
+     * f1.aMoney>f2.bMoney）直接结合；后代在家庭分配基础上按 favorMode 获得 bonus 额外财富。
+     */
+    static Family produceChild(Family f1, Family f2, InheritMode inheritMode,
+                               double[] wealthWeights, FavorMode favorMode,
+                               double bonus, int emotionality, double threshold) {
+        Random rnd = RANDOM_LOCAL.get();
+        boolean emotional = emotionality > 0 && rnd.nextInt(100) < emotionality;
+        String type = sampleChildType(f1, f2, inheritMode, wealthWeights);
+        Family child = Family.marry(f1, f2, type, emotional, threshold);
+        if (child == null) return null;
+        if (favorMode == FavorMode.NONE || bonus <= 0) return child;
+
+        double a = child.aMoney;
+        double b = child.bMoney;
+        switch (favorMode) {
+            case A:
+                a += bonus;
+                break;
+            case B:
+                b += bonus;
+                break;
+            case EQUAL:
+                a += bonus / 2.0;
+                b += bonus / 2.0;
+                break;
+            default:
+                return child;
+        }
+        return Family.explicit(a, b, type);
+    }
+
+    /**
      * 运行模拟。每产生一代调用 onGeneration；stop 被设置时尽快结束。
      * 返回全部代的记录。
      */
     static List<GenerationRecord> run(PairingMode pairingMode,
                                       InheritMode inheritMode,
                                       int maxGenerations,
+                                      int perType,
+                                      FavorMode favorMode,
+                                      double bonus,
+                                      int emotionality,
+                                      double threshold,
                                       Consumer<GenerationRecord> onGeneration,
                                       AtomicBoolean stop) {
         Random rnd = RANDOM_LOCAL.get();
-        List<Family> families = initialFamilies();
+        List<Family> families = initialFamilies(perType);
         List<GenerationRecord> records = new ArrayList<>();
 
         // 第0代：初始家庭
@@ -281,8 +350,8 @@ public class FamilySimulation extends Application {
                             stopped = true;
                             break;
                         }
-                        Family child = Family.marry(f1, f2,
-                                sampleChildType(f1, f2, inheritMode, wealthWeights));
+                        Family child = produceChild(f1, f2, inheritMode, wealthWeights,
+                                favorMode, bonus, emotionality, threshold);
                         if (child != null && seen.add(child)) {
                             children.add(child);
                         }
@@ -300,8 +369,8 @@ public class FamilySimulation extends Application {
                         Family b = shuffled.get(i + 1);
                         Family f1 = rnd.nextBoolean() ? a : b;
                         Family f2 = (f1 == a) ? b : a;
-                        Family child = Family.marry(f1, f2,
-                                sampleChildType(f1, f2, inheritMode, wealthWeights));
+                        Family child = produceChild(f1, f2, inheritMode, wealthWeights,
+                                favorMode, bonus, emotionality, threshold);
                         if (child != null) children.add(child);
                     }
                 } else {
@@ -312,8 +381,8 @@ public class FamilySimulation extends Application {
                         do {
                             f2 = shuffled.get(rnd.nextInt(shuffled.size()));
                         } while (f2 == f1);
-                        Family child = Family.marry(f1, f2,
-                                sampleChildType(f1, f2, inheritMode, wealthWeights));
+                        Family child = produceChild(f1, f2, inheritMode, wealthWeights,
+                                favorMode, bonus, emotionality, threshold);
                         if (child != null) children.add(child);
                     }
                 }
@@ -366,6 +435,12 @@ public class FamilySimulation extends Application {
     private ComboBox<PairingMode> pairingBox;
     private ComboBox<InheritMode> inheritBox;
     private TextField maxGenField;
+    private TextField countField;
+    private ComboBox<FavorMode> favorBox;
+    private TextField bonusField;
+    private TextField thresholdField;
+    private Slider emotionSlider;
+    private Label emotionValue;
     private Button startBtn;
     private Button stopBtn;
     private Label statusLabel;
@@ -400,6 +475,32 @@ public class FamilySimulation extends Application {
         maxGenField = new TextField("100");
         maxGenField.setPrefWidth(70);
 
+        // 第二行：初始家庭数量 / 优惠方式 / 额外财富 / 社会感性程度
+        countField = new TextField("100");
+        countField.setPrefWidth(70);
+
+        favorBox = new ComboBox<>(FXCollections.observableArrayList(FavorMode.values()));
+        favorBox.setValue(FavorMode.NONE);
+        favorBox.setPrefWidth(230);
+
+        bonusField = new TextField("0");
+        bonusField.setPrefWidth(70);
+
+        // 第三行：斩杀线
+        thresholdField = new TextField("32");
+        thresholdField.setPrefWidth(70);
+
+        emotionSlider = new Slider(0, 100, 0);
+        emotionSlider.setShowTickMarks(true);
+        emotionSlider.setMajorTickUnit(20);
+        emotionSlider.setMinorTickCount(3);
+        emotionSlider.setPrefWidth(170);
+        emotionValue = new Label("0%");
+        emotionSlider.valueProperty().addListener((obs, old, nv) ->
+                emotionValue.setText(String.format(Locale.US, "%.0f%%", nv.doubleValue())));
+        HBox emotionBox = new HBox(6, emotionSlider, emotionValue);
+        HBox.setHgrow(emotionSlider, Priority.ALWAYS);
+
         startBtn = new Button("开始运行");
         stopBtn = new Button("停止");
         stopBtn.setDisable(true);
@@ -414,16 +515,32 @@ public class FamilySimulation extends Application {
         bar.add(maxGenField, 5, 0);
         bar.add(startBtn, 6, 0);
         bar.add(stopBtn, 7, 0);
-        for (int col : new int[]{1, 3}) {
+
+        bar.add(new Label("每类家庭数："), 0, 1);
+        bar.add(countField, 1, 1);
+        bar.add(new Label("优惠方式："), 2, 1);
+        bar.add(favorBox, 3, 1);
+        bar.add(new Label("额外财富："), 4, 1);
+        bar.add(bonusField, 5, 1);
+        bar.add(new Label("社会感性程度："), 6, 1);
+        bar.add(emotionBox, 7, 1);
+
+        bar.add(new Label("斩杀线："), 0, 2);
+        bar.add(thresholdField, 1, 2);
+
+        for (int col : new int[]{1, 3, 7}) {
             ColumnConstraints cc = new ColumnConstraints();
             cc.setHgrow(Priority.ALWAYS);
             bar.getColumnConstraints().add(cc);
         }
 
         Label rule = new Label(
-                "规则：初始代三种类型（A>B / A=B / A<B）各100个家庭、money 为 1~100；"
-                + "双方 totalMoney>32 且 f1.aMoney>f2.bMoney 才能结合，"
-                + "后代 totalMoney=f1.aMoney+f2.bMoney 且需 >32；某类型占比≥99% 即胜出。");
+                "规则：初始代三种类型（A>B / A=B / A<B）每类 N 个家庭、money 为 1~N，N 由“每类家庭数”给定；"
+                + "双方 totalMoney 大于“斩杀线”且 f1.aMoney>f2.bMoney 才能结合，"
+                + "后代 totalMoney=f1.aMoney+f2.bMoney 且需大于“斩杀线”（默认 32，可自定义）；"
+                + "“社会感性程度”是每对配对忽略全部配对条件、直接结合的概率（0~100%）；"
+                + "“优惠”使每个新生家庭在家庭分配基础上额外获得财富（给A/给B/平分）；"
+                + "某类型占比≥99% 即胜出。");
         rule.setWrapText(true);
         rule.setMaxWidth(Double.MAX_VALUE);
         rule.setStyle("-fx-text-fill: #666666;");
@@ -578,8 +695,41 @@ public class FamilySimulation extends Application {
             return;
         }
 
+        int perType;
+        try {
+            perType = Integer.parseInt(countField.getText().trim());
+            if (perType < 1 || perType > 100000) throw new NumberFormatException();
+        } catch (NumberFormatException ex) {
+            new Alert(Alert.AlertType.ERROR, "每类家庭数需要是 1~100000 的整数").showAndWait();
+            return;
+        }
+
+        double bonus;
+        try {
+            bonus = Double.parseDouble(bonusField.getText().trim());
+            if (bonus < 0 || Double.isNaN(bonus) || Double.isInfinite(bonus)) {
+                throw new NumberFormatException();
+            }
+        } catch (NumberFormatException ex) {
+            new Alert(Alert.AlertType.ERROR, "额外财富需要是非负数字").showAndWait();
+            return;
+        }
+
         PairingMode pairing = pairingBox.getValue();
         InheritMode inherit = inheritBox.getValue();
+        FavorMode favor = favorBox.getValue();
+        int emotionality = (int) Math.round(emotionSlider.getValue());
+
+        double threshold;
+        try {
+            threshold = Double.parseDouble(thresholdField.getText().trim());
+            if (threshold < 0 || Double.isNaN(threshold) || Double.isInfinite(threshold)) {
+                throw new NumberFormatException();
+            }
+        } catch (NumberFormatException ex) {
+            new Alert(Alert.AlertType.ERROR, "斩杀线需要是非负数字").showAndWait();
+            return;
+        }
 
         genTable.getItems().clear();
         detailTable.getItems().clear();
@@ -591,6 +741,7 @@ public class FamilySimulation extends Application {
         worker = new Thread(() -> {
             try {
                 FamilySimulation.run(pairing, inherit, maxGenerations,
+                        perType, favor, bonus, emotionality, threshold,
                         rec -> Platform.runLater(() -> appendGeneration(rec)),
                         stopFlag);
             } catch (Exception ex) {
@@ -631,6 +782,11 @@ public class FamilySimulation extends Application {
         pairingBox.setDisable(running);
         inheritBox.setDisable(running);
         maxGenField.setDisable(running);
+        countField.setDisable(running);
+        favorBox.setDisable(running);
+        bonusField.setDisable(running);
+        thresholdField.setDisable(running);
+        emotionSlider.setDisable(running);
     }
 
     private void appendGeneration(GenerationRecord rec) {
