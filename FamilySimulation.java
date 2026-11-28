@@ -4,12 +4,14 @@ import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.geometry.Insets;
+import javafx.geometry.Orientation;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.Slider;
+import javafx.scene.control.SplitPane;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
@@ -49,6 +51,8 @@ public class FamilySimulation extends Application {
     static final String[] TYPES = {"A>B", "A=B", "A<B"};
     /** 某种type占比达到该阈值即判定为胜利者 */
     static final double DOMINANCE_RATIO = 0.99;
+    /** 批量运行次数 */
+    static final int BATCH_RUNS = 100;
 
     /** 配对方式 */
     enum PairingMode {
@@ -61,12 +65,16 @@ public class FamilySimulation extends Application {
         @Override public String toString() { return label; }
     }
 
-    /** 继承方式 */
+    /** 继承方式：决定新生家庭的 type 如何从上一代/父母继承（枚举顺序即下拉框顺序） */
     enum InheritMode {
+        FATHER("跟随父亲（A）"),
+        MOTHER("跟随母亲（B）"),
+        PARENT("随机继承父亲或母亲"),
         WEALTH("按上一代财富比例随机"),
-        PARENT("随机继承父母一方"),
-        RICHER("继承更富有一方（财富持平则随机）"),
-        EQUAL("三种类型均等随机");
+        EQUAL("完全随机"),
+        BIAS_GT("偏心 A>B（50%/25%/25%）"),
+        BIAS_EQ("偏心 A=B（50%/25%/25%）"),
+        BIAS_LT("偏心 A<B（50%/25%/25%）");
 
         final String label;
         InheritMode(String label) { this.label = label; }
@@ -85,6 +93,16 @@ public class FamilySimulation extends Application {
         @Override public String toString() { return label; }
     }
 
+    /** 结合条件的计算方式：A 方需要压过 B 方的程度 */
+    enum GapMode {
+        ADD("加数（A > B + n）"),
+        MULTIPLY("倍数（A > n × B）");
+
+        final String label;
+        GapMode(String label) { this.label = label; }
+        @Override public String toString() { return label; }
+    }
+
     /** 家庭：不可变模型 */
     static final class Family {
         final double totalMoney;
@@ -92,9 +110,20 @@ public class FamilySimulation extends Application {
         final double aMoney;
         final double bMoney;
 
+        /** 该家庭没有 A 方（不能充当父亲 f1） */
+        final boolean aNull;
+        /** 该家庭没有 B 方（不能充当母亲 f2） */
+        final boolean bNull;
+
         Family(double totalMoney, String type) {
+            this(totalMoney, type, false, false);
+        }
+
+        Family(double totalMoney, String type, boolean aNull, boolean bNull) {
             this.totalMoney = totalMoney;
             this.type = (type != null) ? type : TYPES[RANDOM_LOCAL.get().nextInt(TYPES.length)];
+            this.aNull = aNull;
+            this.bNull = bNull;
             if ("A>B".equals(this.type)) {
                 this.aMoney = totalMoney;
                 this.bMoney = 0;
@@ -113,6 +142,8 @@ public class FamilySimulation extends Application {
             this.type = type;
             this.aMoney = aMoney;
             this.bMoney = bMoney;
+            this.aNull = false;
+            this.bNull = false;
         }
 
         /** 按显式 a/b 金额创建家庭 */
@@ -128,14 +159,17 @@ public class FamilySimulation extends Application {
         /**
          * 两个Family结合生成新的Family。
          * ignoreAllRules=true（感性配对）时忽略全部配对规则
-         * （双方 totalMoney>斩杀线、f1.aMoney>f2.bMoney、后代 totalMoney>斩杀线）直接结合。
+         * （双方 totalMoney>斩杀线、A>B 条件、后代 totalMoney>斩杀线）直接结合。
+         * gapMode=ADD 时要求 f1.aMoney > f2.bMoney + gap；MULTIPLY 时要求 f1.aMoney > gap * f2.bMoney。
          */
         static Family marry(Family f1, Family f2, String newType, boolean ignoreAllRules,
-                            double threshold) {
+                            double threshold, double gap, GapMode gapMode) {
             double newTotalMoney = f1.aMoney + f2.bMoney;
             if (!ignoreAllRules) {
+                if (f1.aNull || f2.bNull) return null;   // 缺 A 方的不能当父亲，缺 B 方的不能当母亲
                 if (!f1.isValid(threshold) || !f2.isValid(threshold)) return null;
-                if (f1.aMoney <= f2.bMoney) return null;
+                double required = (gapMode == GapMode.MULTIPLY) ? f2.bMoney * gap : f2.bMoney + gap;
+                if (f1.aMoney <= required) return null;
                 if (newTotalMoney <= threshold) return null;
             }
             return new Family(newTotalMoney, newType);
@@ -198,6 +232,90 @@ public class FamilySimulation extends Application {
         List<Family> getFamilies() { return families; }
     }
 
+    /** 批量运行的统计结果（一次运行一行） */
+    static final class BatchResult {
+        final int index;
+        final int[] vanishGen;   // 与 TYPES 顺序一致，-1 表示该类型从未消失
+        final String winner;     // null 表示没有类型达到胜出条件
+        final int finalCount;
+        final int totalGen;      // 总运行批次（最后一代的代数）
+
+        private BatchResult(int index, int[] vanishGen, String winner, int finalCount, int totalGen) {
+            this.index = index;
+            this.vanishGen = vanishGen;
+            this.winner = winner;
+            this.finalCount = finalCount;
+            this.totalGen = totalGen;
+        }
+
+        /** 汇总一次完整运行的各代记录 */
+        static BatchResult of(int index, List<GenerationRecord> records) {
+            int[] vanish = {-1, -1, -1};
+            String winner = null;
+            for (GenerationRecord r : records) {
+                for (int i = 0; i < TYPES.length; i++) {
+                    if (vanish[i] < 0 && r.counts[i] == 0) vanish[i] = r.gen;
+                }
+                if (r.count == 0) continue;   // 空代（无有效后代）不参与胜者判定
+                for (int i = 0; i < TYPES.length; i++) {
+                    if (winner == null && (double) r.counts[i] / r.count >= DOMINANCE_RATIO) {
+                        winner = TYPES[i];
+                    }
+                }
+            }
+            int finalCount = records.isEmpty() ? 0 : records.get(records.size() - 1).count;
+            int totalGen = records.isEmpty() ? 0 : records.get(records.size() - 1).gen;
+            return new BatchResult(index, vanish, winner, finalCount, totalGen);
+        }
+
+        String getIndexText() { return String.valueOf(index); }
+
+        String getVanishText(int i) {
+            if (vanishGen[i] < 0) return "—";
+            String text = String.valueOf(vanishGen[i]);
+            return vanishGen[i] == totalGen ? text + "（最后批次）" : text;
+        }
+
+        String getWinnerText() { return winner == null ? "无胜者" : winner; }
+
+        String getFinalCountText() { return String.valueOf(finalCount); }
+
+        String getTotalGenText() { return String.valueOf(totalGen); }
+    }
+
+    /** 一次运行所需的参数（校验后的快照） */
+    static final class SimParams {
+        final PairingMode pairing;
+        final InheritMode inherit;
+        final int maxGenerations;
+        final int perType;
+        final FavorMode favor;
+        final double bonusMin;
+        final double bonusMax;
+        final int emotionality;
+        final double threshold;
+        final double gap;
+        final GapMode gapMode;
+        final int batchRuns;
+
+        SimParams(PairingMode pairing, InheritMode inherit, int maxGenerations, int perType,
+                  FavorMode favor, double bonusMin, double bonusMax, int emotionality,
+                  double threshold, double gap, GapMode gapMode, int batchRuns) {
+            this.pairing = pairing;
+            this.inherit = inherit;
+            this.maxGenerations = maxGenerations;
+            this.perType = perType;
+            this.favor = favor;
+            this.bonusMin = bonusMin;
+            this.bonusMax = bonusMax;
+            this.emotionality = emotionality;
+            this.threshold = threshold;
+            this.gap = gap;
+            this.gapMode = gapMode;
+            this.batchRuns = batchRuns;
+        }
+    }
+
     /** 明细表行（带序号） */
     static final class DetailRow {
         final int idx;
@@ -206,8 +324,8 @@ public class FamilySimulation extends Application {
         int getIdx() { return idx; }
         String getType() { return family.type; }
         String getTotal() { return fmtMoney(family.totalMoney); }
-        String getA() { return fmtMoney(family.aMoney); }
-        String getB() { return fmtMoney(family.bMoney); }
+        String getA() { return family.aNull ? "null" : fmtMoney(family.aMoney); }
+        String getB() { return family.bNull ? "null" : fmtMoney(family.bMoney); }
     }
 
     // 每个工作线程独立的 Random，避免与其他线程共享
@@ -224,12 +342,15 @@ public class FamilySimulation extends Application {
     /**
      * 初始家庭：三种类型，每种类型生成 money 从 1 到 perType（各一个）的家庭，
      * 每种类型 perType 个，共 3*perType 个。
+     * 其中 A>B 类型有一半家庭 B 方缺失（bNull），A<B 类型有一半家庭 A 方缺失（aNull）。
      */
     static List<Family> initialFamilies(int perType) {
         List<Family> families = new ArrayList<>(perType * TYPES.length);
         for (String type : TYPES) {
             for (int money = 1; money <= perType; money++) {
-                families.add(new Family(money, type));
+                boolean aNull = "A<B".equals(type) && (money % 2 == 0);
+                boolean bNull = "A>B".equals(type) && (money % 2 == 0);
+                families.add(new Family(money, type, aNull, bNull));
             }
         }
         Collections.shuffle(families);
@@ -251,37 +372,58 @@ public class FamilySimulation extends Application {
         return weights.length - 1;
     }
 
-    /** 根据继承方式决定新家庭的type */
+    /**
+     * 根据继承方式决定新家庭的type。
+     * f1 为父亲（A方，提供 aMoney），f2 为母亲（B方，提供 bMoney）。
+     */
     static String sampleChildType(Family f1, Family f2, InheritMode mode, double[] wealthWeights) {
         Random rnd = RANDOM_LOCAL.get();
         switch (mode) {
             case WEALTH:
                 return TYPES[weightedIndex(wealthWeights)];
+            case FATHER:
+                return f1.type;
+            case MOTHER:
+                return f2.type;
             case PARENT:
                 return rnd.nextBoolean() ? f1.type : f2.type;
-            case RICHER:
-                if (f1.totalMoney > f2.totalMoney) return f1.type;
-                if (f2.totalMoney > f1.totalMoney) return f2.type;
-                return rnd.nextBoolean() ? f1.type : f2.type;
+            case BIAS_GT:
+                return biasedType(0);
+            case BIAS_EQ:
+                return biasedType(1);
+            case BIAS_LT:
+                return biasedType(2);
             case EQUAL:
             default:
                 return TYPES[rnd.nextInt(TYPES.length)];
         }
     }
 
+    /** 按 50% / 25% / 25% 加权随机：favoredIdx 指向的类型占 50%，其余各 25% */
+    static String biasedType(int favoredIdx) {
+        double[] weights = new double[TYPES.length];
+        for (int i = 0; i < weights.length; i++) {
+            weights[i] = (i == favoredIdx) ? 50 : 25;
+        }
+        return TYPES[weightedIndex(weights)];
+    }
+
     /**
      * 一对家庭产生一个后代（失败返回null）。
-     * emotionality 为 0~100 的社会感性程度：以该概率忽略全部配对规则（双方/后代 totalMoney>斩杀线、
-     * f1.aMoney>f2.bMoney）直接结合；后代在家庭分配基础上按 favorMode 获得 bonus 额外财富。
+     * emotionality 为 0~100 的社会感性程度：以该概率忽略全部配对规则直接结合；
+     * 后代在家庭分配基础上按 favorMode 获得 [bonusMin, bonusMax] 范围内的随机额外财富。
      */
     static Family produceChild(Family f1, Family f2, InheritMode inheritMode,
                                double[] wealthWeights, FavorMode favorMode,
-                               double bonus, int emotionality, double threshold) {
+                               double bonusMin, double bonusMax, int emotionality,
+                               double threshold, double gap, GapMode gapMode) {
         Random rnd = RANDOM_LOCAL.get();
         boolean emotional = emotionality > 0 && rnd.nextInt(100) < emotionality;
         String type = sampleChildType(f1, f2, inheritMode, wealthWeights);
-        Family child = Family.marry(f1, f2, type, emotional, threshold);
+        Family child = Family.marry(f1, f2, type, emotional, threshold, gap, gapMode);
         if (child == null) return null;
+
+        double bonus = (bonusMax <= 0) ? 0 : bonusMin + rnd.nextDouble() * (bonusMax - bonusMin);
         if (favorMode == FavorMode.NONE || bonus <= 0) return child;
 
         double a = child.aMoney;
@@ -312,9 +454,12 @@ public class FamilySimulation extends Application {
                                       int maxGenerations,
                                       int perType,
                                       FavorMode favorMode,
-                                      double bonus,
+                                      double bonusMin,
+                                      double bonusMax,
                                       int emotionality,
                                       double threshold,
+                                      double gap,
+                                      GapMode gapMode,
                                       Consumer<GenerationRecord> onGeneration,
                                       AtomicBoolean stop) {
         Random rnd = RANDOM_LOCAL.get();
@@ -351,7 +496,7 @@ public class FamilySimulation extends Application {
                             break;
                         }
                         Family child = produceChild(f1, f2, inheritMode, wealthWeights,
-                                favorMode, bonus, emotionality, threshold);
+                                favorMode, bonusMin, bonusMax, emotionality, threshold, gap, gapMode);
                         if (child != null && seen.add(child)) {
                             children.add(child);
                         }
@@ -370,7 +515,7 @@ public class FamilySimulation extends Application {
                         Family f1 = rnd.nextBoolean() ? a : b;
                         Family f2 = (f1 == a) ? b : a;
                         Family child = produceChild(f1, f2, inheritMode, wealthWeights,
-                                favorMode, bonus, emotionality, threshold);
+                                favorMode, bonusMin, bonusMax, emotionality, threshold, gap, gapMode);
                         if (child != null) children.add(child);
                     }
                 } else {
@@ -382,7 +527,7 @@ public class FamilySimulation extends Application {
                             f2 = shuffled.get(rnd.nextInt(shuffled.size()));
                         } while (f2 == f1);
                         Family child = produceChild(f1, f2, inheritMode, wealthWeights,
-                                favorMode, bonus, emotionality, threshold);
+                                favorMode, bonusMin, bonusMax, emotionality, threshold, gap, gapMode);
                         if (child != null) children.add(child);
                     }
                 }
@@ -424,7 +569,6 @@ public class FamilySimulation extends Application {
             if (onGeneration != null) onGeneration.accept(rec);
 
             families = children;
-            if (winner != null) break;
         }
 
         return records;
@@ -437,12 +581,17 @@ public class FamilySimulation extends Application {
     private TextField maxGenField;
     private TextField countField;
     private ComboBox<FavorMode> favorBox;
-    private TextField bonusField;
+    private TextField bonusMinField;
+    private TextField bonusMaxField;
     private TextField thresholdField;
+    private TextField gapField;
+    private ComboBox<GapMode> gapModeBox;
+    private TextField batchRunsField;
     private Slider emotionSlider;
     private Label emotionValue;
     private Button startBtn;
     private Button stopBtn;
+    private Button batchBtn;
     private Label statusLabel;
     private TableView<GenerationRecord> genTable;
     private TableView<DetailRow> detailTable;
@@ -475,7 +624,7 @@ public class FamilySimulation extends Application {
         maxGenField = new TextField("100");
         maxGenField.setPrefWidth(70);
 
-        // 第二行：初始家庭数量 / 优惠方式 / 额外财富 / 社会感性程度
+        // 第二行：初始家庭数量 / 优惠方式 / 额外财富（随机区间）/ 社会感性程度
         countField = new TextField("100");
         countField.setPrefWidth(70);
 
@@ -483,12 +632,23 @@ public class FamilySimulation extends Application {
         favorBox.setValue(FavorMode.NONE);
         favorBox.setPrefWidth(230);
 
-        bonusField = new TextField("0");
-        bonusField.setPrefWidth(70);
+        bonusMinField = new TextField("0");
+        bonusMinField.setPrefWidth(60);
+        bonusMaxField = new TextField("0");
+        bonusMaxField.setPrefWidth(60);
+        HBox bonusBox = new HBox(4, bonusMinField, new Label("~"), bonusMaxField);
 
-        // 第三行：斩杀线
+        // 第三行：斩杀线 + 结合条件（加数/倍数）
         thresholdField = new TextField("32");
         thresholdField.setPrefWidth(70);
+
+        gapField = new TextField("0");
+        gapField.setPrefWidth(60);
+
+        gapModeBox = new ComboBox<>(FXCollections.observableArrayList(GapMode.values()));
+        gapModeBox.setValue(GapMode.ADD);
+        gapModeBox.setPrefWidth(170);
+        HBox gapBox = new HBox(6, gapModeBox, gapField);
 
         emotionSlider = new Slider(0, 100, 0);
         emotionSlider.setShowTickMarks(true);
@@ -507,6 +667,12 @@ public class FamilySimulation extends Application {
         startBtn.setOnAction(e -> startSimulation());
         stopBtn.setOnAction(e -> stopSimulation());
 
+        batchBtn = new Button("批量运行");
+        batchBtn.setOnAction(e -> startBatch());
+        batchRunsField = new TextField(String.valueOf(BATCH_RUNS));
+        batchRunsField.setPrefWidth(60);
+        HBox batchBox = new HBox(6, new Label("批量次数："), batchRunsField, batchBtn);
+
         bar.add(new Label("配对方式："), 0, 0);
         bar.add(pairingBox, 1, 0);
         bar.add(new Label("继承方式："), 2, 0);
@@ -520,13 +686,16 @@ public class FamilySimulation extends Application {
         bar.add(countField, 1, 1);
         bar.add(new Label("优惠方式："), 2, 1);
         bar.add(favorBox, 3, 1);
-        bar.add(new Label("额外财富："), 4, 1);
-        bar.add(bonusField, 5, 1);
+        bar.add(new Label("额外财富（随机区间）："), 4, 1);
+        bar.add(bonusBox, 5, 1);
         bar.add(new Label("社会感性程度："), 6, 1);
         bar.add(emotionBox, 7, 1);
 
         bar.add(new Label("斩杀线："), 0, 2);
         bar.add(thresholdField, 1, 2);
+        bar.add(new Label("结合条件："), 2, 2);
+        bar.add(gapBox, 3, 2);
+        bar.add(batchBox, 4, 2);
 
         for (int col : new int[]{1, 3, 7}) {
             ColumnConstraints cc = new ColumnConstraints();
@@ -536,11 +705,13 @@ public class FamilySimulation extends Application {
 
         Label rule = new Label(
                 "规则：初始代三种类型（A>B / A=B / A<B）每类 N 个家庭、money 为 1~N，N 由“每类家庭数”给定；"
-                + "双方 totalMoney 大于“斩杀线”且 f1.aMoney>f2.bMoney 才能结合，"
+                + "双方 totalMoney 大于“斩杀线”，且满足“结合条件”才能结合："
+                + "选“加数”要求 f1.aMoney > f2.bMoney + n，选“倍数”要求 f1.aMoney > n × f2.bMoney；"
                 + "后代 totalMoney=f1.aMoney+f2.bMoney 且需大于“斩杀线”（默认 32，可自定义）；"
                 + "“社会感性程度”是每对配对忽略全部配对条件、直接结合的概率（0~100%）；"
-                + "“优惠”使每个新生家庭在家庭分配基础上额外获得财富（给A/给B/平分）；"
-                + "某类型占比≥99% 即胜出。");
+                + "“优惠”使每个新生家庭在家庭分配基础上额外获得财富，金额在给定区间内随机（给A/给B/平分）；"
+                + "初始代中 A>B 家庭有一半 B 方缺失、A<B 家庭有一半 A 方缺失（缺 A 不能当父亲、缺 B 不能当母亲）；"
+                + "某类型占比≥99% 即判定胜出，但不会中止运行，会一直跑到最大代数。");
         rule.setWrapText(true);
         rule.setMaxWidth(Double.MAX_VALUE);
         rule.setStyle("-fx-text-fill: #666666;");
@@ -551,11 +722,7 @@ public class FamilySimulation extends Application {
         top.getChildren().addAll(bar, rule, statusLabel);
         root.setTop(top);
 
-        // ---------- 中间：上下两个表格 ----------
-        VBox center = new VBox(8);
-        center.setPadding(new Insets(0, 10, 10, 10));
-        VBox.setVgrow(center, Priority.ALWAYS);
-
+        // ---------- 中间：上下两个表格（可拖动分隔条调整高度） ----------
         VBox genBox = new VBox(4);
         Label genTitle = new Label("每一代结果（点击某行可查看该代家庭明细）");
         genTable = buildGenerationTable();
@@ -568,11 +735,11 @@ public class FamilySimulation extends Application {
         VBox.setVgrow(detailTable, Priority.ALWAYS);
         detailBox.getChildren().addAll(detailTitle, detailTable);
 
-        VBox.setVgrow(genBox, Priority.ALWAYS);
-        VBox.setVgrow(detailBox, Priority.ALWAYS);
-        center.getChildren().addAll(genBox, detailBox);
+        SplitPane center = new SplitPane(genBox, detailBox);
+        center.setOrientation(Orientation.VERTICAL);
+        center.setDividerPositions(0.5);
+        center.setPadding(new Insets(0, 10, 10, 10));
         root.setCenter(center);
-        BorderPane.setMargin(center, new Insets(0));
 
         Scene scene = new Scene(root, 1060, 720);
         stage.setScene(scene);
@@ -617,7 +784,8 @@ public class FamilySimulation extends Application {
                 } else if (r.getStatus().contains("结束") && !r.getStatus().contains("最大代数")) {
                     bg = "#fff1f0";
                 }
-                setStyle(bg.isEmpty() ? "" : "-fx-background-color: " + bg + ";");
+                // 同时设置 -fx-background（决定选中时文字颜色的查表色），否则选中后是白字配浅色底
+                setStyle(bg.isEmpty() ? "" : "-fx-background: " + bg + "; -fx-background-color: " + bg + ";");
             }
         });
 
@@ -685,14 +853,15 @@ public class FamilySimulation extends Application {
 
     // ---------- 运行控制 ----------
 
-    private void startSimulation() {
+    /** 读取并校验界面参数；校验失败时弹窗并返回 null */
+    private SimParams readParams() {
         int maxGenerations;
         try {
             maxGenerations = Integer.parseInt(maxGenField.getText().trim());
             if (maxGenerations < 1) throw new NumberFormatException();
         } catch (NumberFormatException ex) {
             new Alert(Alert.AlertType.ERROR, "最大代数需要是正整数").showAndWait();
-            return;
+            return null;
         }
 
         int perType;
@@ -701,24 +870,23 @@ public class FamilySimulation extends Application {
             if (perType < 1 || perType > 100000) throw new NumberFormatException();
         } catch (NumberFormatException ex) {
             new Alert(Alert.AlertType.ERROR, "每类家庭数需要是 1~100000 的整数").showAndWait();
-            return;
+            return null;
         }
 
-        double bonus;
+        double bonusMin;
+        double bonusMax;
         try {
-            bonus = Double.parseDouble(bonusField.getText().trim());
-            if (bonus < 0 || Double.isNaN(bonus) || Double.isInfinite(bonus)) {
+            bonusMin = Double.parseDouble(bonusMinField.getText().trim());
+            bonusMax = Double.parseDouble(bonusMaxField.getText().trim());
+            if (bonusMin < 0 || bonusMax < 0 || bonusMax < bonusMin
+                    || Double.isNaN(bonusMin) || Double.isNaN(bonusMax)
+                    || Double.isInfinite(bonusMin) || Double.isInfinite(bonusMax)) {
                 throw new NumberFormatException();
             }
         } catch (NumberFormatException ex) {
-            new Alert(Alert.AlertType.ERROR, "额外财富需要是非负数字").showAndWait();
-            return;
+            new Alert(Alert.AlertType.ERROR, "额外财富需要是非负数字，且最小值不能大于最大值").showAndWait();
+            return null;
         }
-
-        PairingMode pairing = pairingBox.getValue();
-        InheritMode inherit = inheritBox.getValue();
-        FavorMode favor = favorBox.getValue();
-        int emotionality = (int) Math.round(emotionSlider.getValue());
 
         double threshold;
         try {
@@ -728,8 +896,37 @@ public class FamilySimulation extends Application {
             }
         } catch (NumberFormatException ex) {
             new Alert(Alert.AlertType.ERROR, "斩杀线需要是非负数字").showAndWait();
-            return;
+            return null;
         }
+
+        double gap;
+        try {
+            gap = Double.parseDouble(gapField.getText().trim());
+            if (gap < 0 || Double.isNaN(gap) || Double.isInfinite(gap)) {
+                throw new NumberFormatException();
+            }
+        } catch (NumberFormatException ex) {
+            new Alert(Alert.AlertType.ERROR, "结合条件的 n 需要是非负数字").showAndWait();
+            return null;
+        }
+
+        int batchRuns;
+        try {
+            batchRuns = Integer.parseInt(batchRunsField.getText().trim());
+            if (batchRuns < 1 || batchRuns > 100000) throw new NumberFormatException();
+        } catch (NumberFormatException ex) {
+            new Alert(Alert.AlertType.ERROR, "批量次数需要是 1~100000 的整数").showAndWait();
+            return null;
+        }
+
+        return new SimParams(pairingBox.getValue(), inheritBox.getValue(), maxGenerations, perType,
+                favorBox.getValue(), bonusMin, bonusMax, (int) Math.round(emotionSlider.getValue()),
+                threshold, gap, gapModeBox.getValue(), batchRuns);
+    }
+
+    private void startSimulation() {
+        SimParams p = readParams();
+        if (p == null) return;
 
         genTable.getItems().clear();
         detailTable.getItems().clear();
@@ -740,8 +937,8 @@ public class FamilySimulation extends Application {
         stopFlag = new AtomicBoolean(false);
         worker = new Thread(() -> {
             try {
-                FamilySimulation.run(pairing, inherit, maxGenerations,
-                        perType, favor, bonus, emotionality, threshold,
+                FamilySimulation.run(p.pairing, p.inherit, p.maxGenerations, p.perType,
+                        p.favor, p.bonusMin, p.bonusMax, p.emotionality, p.threshold, p.gap, p.gapMode,
                         rec -> Platform.runLater(() -> appendGeneration(rec)),
                         stopFlag);
             } catch (Exception ex) {
@@ -769,6 +966,135 @@ public class FamilySimulation extends Application {
         worker.start();
     }
 
+    /** 批量运行：用当前参数连续跑用户指定次数，汇总每次的消失批次/胜者/最终规模 */
+    private void startBatch() {
+        SimParams p = readParams();
+        if (p == null) return;
+
+        genTable.getItems().clear();
+        detailTable.getItems().clear();
+
+        setRunning(true);
+        statusLabel.setText("批量运行中：0/" + p.batchRuns);
+
+        stopFlag = new AtomicBoolean(false);
+        AtomicBoolean stop = stopFlag;
+        final int totalRuns = p.batchRuns;
+
+        worker = new Thread(() -> {
+            List<BatchResult> results = new ArrayList<>(totalRuns);
+            try {
+                for (int i = 0; i < totalRuns && !stop.get(); i++) {
+                    List<GenerationRecord> records = FamilySimulation.run(p.pairing, p.inherit,
+                            p.maxGenerations, p.perType, p.favor, p.bonusMin, p.bonusMax,
+                            p.emotionality, p.threshold, p.gap, p.gapMode, null, stop);
+                    results.add(BatchResult.of(results.size() + 1, records));
+                    final int done = results.size();
+                    Platform.runLater(() ->
+                            statusLabel.setText("批量运行中：" + done + "/" + totalRuns));
+                }
+                final List<BatchResult> snapshot = results;
+                final boolean aborted = stop.get();
+                Platform.runLater(() -> finishBatch(snapshot, aborted));
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    new Alert(Alert.AlertType.ERROR, "批量运行出错：" + ex).showAndWait();
+                    statusLabel.setText("批量运行出错：" + ex.getMessage());
+                    setRunning(false);
+                });
+            }
+        }, "family-batch-worker");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void finishBatch(List<BatchResult> results, boolean aborted) {
+        setRunning(false);
+        statusLabel.setText((aborted ? "批量运行已停止" : "批量运行完成")
+                + "，共 " + results.size() + " 次");
+        if (!results.isEmpty()) showBatchWindow(results);
+    }
+
+    /** 批量结果窗口：每次运行一行，顶部给出胜出次数、平均最终家庭数与平均运行批次 */
+    private void showBatchWindow(List<BatchResult> results) {
+        int[] winCount = new int[TYPES.length + 1];   // 末位计“无胜者”
+        double totalFinal = 0;
+        double totalGenSum = 0;
+        for (BatchResult r : results) {
+            totalFinal += r.finalCount;
+            totalGenSum += r.totalGen;
+            int idx = TYPES.length;
+            for (int i = 0; i < TYPES.length; i++) {
+                if (TYPES[i].equals(r.winner)) { idx = i; break; }
+            }
+            winCount[idx]++;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("共 ").append(results.size()).append(" 次　胜出次数：");
+        for (int i = 0; i < TYPES.length; i++) {
+            sb.append(TYPES[i]).append(" ").append(winCount[i]).append(" 次　");
+        }
+        sb.append("无胜者 ").append(winCount[TYPES.length]).append(" 次　")
+          .append(String.format(Locale.US, "平均运行批次 %.2f　平均最终家庭数 %.1f",
+                  totalGenSum / results.size(), totalFinal / results.size()));
+
+        Label summary = new Label(sb.toString());
+        summary.setWrapText(true);
+        summary.setMaxWidth(Double.MAX_VALUE);
+        summary.setStyle("-fx-text-fill: #0050b3;");
+
+        TableView<BatchResult> table = new TableView<>();
+        table.setColumnResizePolicy(TableView.UNCONSTRAINED_RESIZE_POLICY);
+        table.getItems().addAll(results);
+
+        String[] vanishTitles = {TYPES[0] + " 消失批次", TYPES[1] + " 消失批次", TYPES[2] + " 消失批次"};
+        TableColumn<BatchResult, String> idxCol = new TableColumn<>("序号");
+        idxCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getIndexText()));
+        idxCol.setPrefWidth(60);
+        table.getColumns().add(idxCol);
+        for (int i = 0; i < vanishTitles.length; i++) {
+            final int k = i;
+            TableColumn<BatchResult, String> col = new TableColumn<>(vanishTitles[i]);
+            col.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getVanishText(k)));
+            col.setPrefWidth(150);
+            table.getColumns().add(col);
+        }
+        TableColumn<BatchResult, String> winnerCol = new TableColumn<>("获胜类型");
+        winnerCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getWinnerText()));
+        winnerCol.setPrefWidth(120);
+        table.getColumns().add(winnerCol);
+        TableColumn<BatchResult, String> totalGenCol = new TableColumn<>("总运行批次");
+        totalGenCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getTotalGenText()));
+        totalGenCol.setPrefWidth(100);
+        table.getColumns().add(totalGenCol);
+        TableColumn<BatchResult, String> finalCol = new TableColumn<>("最终家庭总数");
+        finalCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getFinalCountText()));
+        finalCol.setPrefWidth(130);
+        table.getColumns().add(finalCol);
+
+        table.setRowFactory(tv -> new TableRow<BatchResult>() {
+            @Override
+            protected void updateItem(BatchResult r, boolean empty) {
+                super.updateItem(r, empty);
+                // 同时设置 -fx-background，避免选中后文字颜色变成白色而看不清
+                setStyle(empty || r == null || r.winner == null ? ""
+                        : "-fx-background: #f6ffed; -fx-background-color: #f6ffed;");
+            }
+        });
+
+        VBox box = new VBox(8, summary, table);
+        box.setPadding(new Insets(10));
+        VBox.setVgrow(table, Priority.ALWAYS);
+
+        Stage stage = new Stage();
+        stage.setTitle("批量运行统计（" + results.size() + " 次）");
+        stage.setScene(new Scene(box, 920, 620));
+        stage.setMinWidth(760);
+        stage.setMinHeight(400);
+        stage.show();
+    }
+
     private void stopSimulation() {
         if (stopFlag != null) {
             stopFlag.set(true);
@@ -779,13 +1105,18 @@ public class FamilySimulation extends Application {
     private void setRunning(boolean running) {
         startBtn.setDisable(running);
         stopBtn.setDisable(!running);
+        batchBtn.setDisable(running);
         pairingBox.setDisable(running);
         inheritBox.setDisable(running);
         maxGenField.setDisable(running);
         countField.setDisable(running);
         favorBox.setDisable(running);
-        bonusField.setDisable(running);
+        bonusMinField.setDisable(running);
+        bonusMaxField.setDisable(running);
         thresholdField.setDisable(running);
+        gapField.setDisable(running);
+        gapModeBox.setDisable(running);
+        batchRunsField.setDisable(running);
         emotionSlider.setDisable(running);
     }
 
