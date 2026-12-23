@@ -67,8 +67,8 @@ public class FamilySimulation extends Application {
 
     /** 继承方式：决定新生家庭的 type 如何从上一代/父母继承（枚举顺序即下拉框顺序） */
     enum InheritMode {
-        FATHER("跟随父亲（A）"),
-        MOTHER("跟随母亲（B）"),
+        FATHER("继承父亲（A）"),
+        MOTHER("继承母亲（B）"),
         PARENT("随机继承父亲或母亲"),
         WEALTH("按上一代财富比例随机"),
         EQUAL("完全随机"),
@@ -741,11 +741,28 @@ public class FamilySimulation extends Application {
         center.setPadding(new Insets(0, 10, 10, 10));
         root.setCenter(center);
 
-        Scene scene = new Scene(root, 1060, 720);
+        Scene scene = new Scene(root, 1440, 810);
         stage.setScene(scene);
-        stage.setMinWidth(1000);
-        stage.setMinHeight(600);
+        stage.setMinWidth(1280);
+        stage.setMinHeight(720);
         stage.show();
+
+        // 内容区始终保持 16:9（宽 : 高 = 16 : 9），拖动任意一边时另一边联动
+        final double decoW = stage.getWidth() - scene.getWidth();   // 窗口边框宽度
+        final double decoH = stage.getHeight() - scene.getHeight(); // 标题栏等高度
+        boolean[] adjusting = {false};
+        scene.widthProperty().addListener((o, ov, nv) -> {
+            if (adjusting[0]) return;
+            adjusting[0] = true;
+            stage.setHeight(nv.doubleValue() * 9.0 / 16.0 + decoH);
+            adjusting[0] = false;
+        });
+        scene.heightProperty().addListener((o, ov, nv) -> {
+            if (adjusting[0]) return;
+            adjusting[0] = true;
+            stage.setWidth(nv.doubleValue() * 16.0 / 9.0 + decoW);
+            adjusting[0] = false;
+        });
     }
 
     /** 上半部分：每一代统计表 */

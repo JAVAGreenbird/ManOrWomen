@@ -116,6 +116,31 @@ Start-Process -FilePath (Get-Command javaw).Source -ArgumentList @(
 
 > 注意：初始家庭的 `totalMoney` 为 1~N。若 N ≤ 斩杀线，初始代全部家庭都低于门槛，只有靠「社会感性程度」才可能产生后代。
 
+### 4.1 配置文件 config.properties
+
+程序启动时读取工作目录下的 `config.properties`，用它填充界面输入框的默认值（之后仍可手动修改）。修改配置后需**重新启动程序**生效；文件缺失、读取失败或某项留空时回退到内置默认值，带 UTF-8 BOM 的文件也能正确读取。
+
+| 配置项 | 对应界面参数 | 默认值 |
+| --- | --- | --- |
+| `family.perType` | 每类家庭数 | 100 |
+| `threshold` | 斩杀线 | 32 |
+| `maxGenerations` | 最大代数 | 100 |
+| `bonus.min` / `bonus.max` | 额外财富区间 | 0 / 0 |
+| `batch.runs` | 批量次数 | 100 |
+
+示例：
+
+```properties
+family.perType=200
+threshold=20
+maxGenerations=60
+bonus.min=5
+bonus.max=15
+batch.runs=50
+```
+
+成功读取配置时，状态栏会显示「就绪（默认值已读取 config.properties）」。
+
 ---
 
 ## 5. 三种配对方式
@@ -144,8 +169,8 @@ Start-Process -FilePath (Get-Command javaw).Source -ArgumentList @(
 
 | 选项 | 逻辑 |
 | --- | --- |
-| 跟随父亲（A） | 直接取父亲 `f1.type` |
-| 跟随母亲（B） | 直接取母亲 `f2.type` |
+| 继承父亲（A） | 直接取父亲 `f1.type` |
+| 继承母亲（B） | 直接取母亲 `f2.type` |
 | 随机继承父亲或母亲 | 各 50% 取 `f1.type` 或 `f2.type` |
 | 按上一代财富比例随机 | 按上一代 A>B / A=B / A<B 各自的财富总量加权随机 |
 | 完全随机 | 三种类型等概率随机，与父母无关 |
@@ -234,6 +259,21 @@ Start-Process -FilePath (Get-Command javaw).Source -ArgumentList @(
 | 最终家庭总数 | 最后一次记录的家庭数 |
 
 窗口顶部汇总：每种类型的胜出次数、无胜者次数、平均运行批次、平均最终家庭数；有胜者的行以浅绿底色标出。
+
+---
+
+### 导出 Excel
+
+参数区第三行「批量运行」右侧的「导出 Excel」按钮把当前结果导出为 `.xlsx`（运行中禁用）：
+
+| 工作表 | 内容 |
+| --- | --- |
+| 代列表 | 上表全部行：代数、家庭数、三类数量与占比、总财富、平均财富、状态 |
+| 明细 第 N 代 | 仅当上表选中某一行时导出，内容为下表该代全部家庭的序号、类型、totalMoney、aMoney、bMoney（缺失方写 `null`） |
+
+批量统计窗口右上角也有「导出 Excel」，导出两个工作表：「汇总」（运行次数、各类胜出次数、无胜者次数、平均运行批次、平均最终家庭数）与「批量统计」（逐次运行的明细）。
+
+实现要点：不依赖任何第三方库，直接拼装 OOXML（`[Content_Types].xml`、`workbook.xml`、`styles.xml`、各 `sheetN.xml`）并用 `ZipOutputStream` 打包；数字写成数值单元格、其余写为内联字符串，表头加粗；文件名默认 `family_simulation_yyyyMMdd_HHmmss.xlsx` / `family_batch_yyyyMMdd_HHmmss.xlsx`。
 
 ---
 
